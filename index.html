@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>AI Exercise Form Coach</title>
+
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #0f0f0f;
+      color: #f0f0f0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 2rem 1rem;
+    }
+
+    h1 { font-size: 1.6rem; margin-bottom: 0.25rem; }
+    .subtitle { color: #888; margin-bottom: 1rem; }
+
+    .selector {
+      width: 100%;
+      max-width: 700px;
+      margin-bottom: 1rem;
+    }
+
+    select {
+      width: 100%;
+      padding: 10px;
+      border-radius: 8px;
+      background: #1a1a1a;
+      color: #fff;
+      border: 1px solid #333;
+    }
+
+    #cam-wrap {
+      position: relative;
+      width: 100%;
+      max-width: 700px;
+      aspect-ratio: 4/3;
+      background: #1a1a1a;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid #2a2a2a;
+    }
+
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+      display: none;
+    }
+
+    #phase-indicator {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      background: rgba(0,0,0,0.6);
+      padding: 5px 12px;
+      border-radius: 20px;
+      font-size: 13px;
+    }
+
+    #correction-banner {
+      position: absolute;
+      bottom: 0;
+      width: 100%;
+      text-align: center;
+      padding: 12px;
+      font-size: 16px;
+      display: none;
+      color: white;
+    }
+
+    .good { background: rgba(10,100,65,0.85); }
+    .warn { background: rgba(155,95,0,0.85); }
+    .error { background: rgba(185,40,20,0.85); }
+
+    .controls {
+      display: flex;
+      width: 100%;
+      max-width: 700px;
+      align-items: center;
+      margin-top: 1rem;
+    }
+
+    #rep-counter {
+      font-size: 42px;
+    }
+
+    button {
+      margin-left: auto;
+      padding: 10px 16px;
+      background: #1a1a1a;
+      border: 1px solid #333;
+      color: white;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    #start-btn {
+      width: 100%;
+      max-width: 700px;
+      margin-top: 1rem;
+      padding: 12px;
+    }
+  </style>
+</head>
+
+<body>
+
+<h1>AI Exercise Form Coach</h1>
+<p class="subtitle">Real-time feedback using your camera</p>
+
+<div class="selector">
+  <select id="exercise-select">
+    <option value="bicep_curl">Bicep Curl</option>
+    <option value="squat">Squat</option>
+    <option value="pushup">Push-Up</option>
+    <option value="shoulder_press">Shoulder Press</option>
+  </select>
+</div>
+
+<div id="cam-wrap">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="phase-indicator">Ready</div>
+  <div id="correction-banner"></div>
+</div>
+
+<div class="controls">
+  <div>
+    <div id="rep-counter">0</div>
+    <small>Reps</small>
+  </div>
+  <button id="reset-btn">Reset</button>
+</div>
+
+<button id="start-btn">Start Camera</button>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5/pose.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3/drawing_utils.js"></script>
+
+<script>
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+const startBtn = document.getElementById('start-btn');
+const repCounter = document.getElementById('rep-counter');
+const phaseEl = document.getElementById('phase-indicator');
+const bannerEl = document.getElementById('correction-banner');
+const exerciseSelect = document.getElementById('exercise-select');
+
+let reps = 0;
+let repState = 'start';
+let currentExercise = 'bicep_curl';
+
+let audioCtx;
+let lastCorrectionTime = 0;
+
+/* ---------------- AUDIO ---------------- */
+function beep() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+
+  osc.type = "sine";
+  osc.frequency.value = 800;
+
+  gain.gain.value = 0.1;
+
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.15);
+}
+
+/* ---------------- UI ---------------- */
+function showBanner(msg, type) {
+  bannerEl.textContent = msg;
+  bannerEl.className = type;
+  bannerEl.style.display = 'block';
+  setTimeout(() => bannerEl.style.display = 'none', 2000);
+}
+
+function showCorrection(msg, severity = "warn") {
+  const now = Date.now();
+  if (now - lastCorrectionTime < 1200) return;
+
+  lastCorrectionTime = now;
+  showBanner(msg, severity);
+
+  if (severity === "error") beep();
+}
+
+/* ---------------- MATH ---------------- */
+function angle3(a, b, c) {
+  const ab = [a.x - b.x, a.y - b.y];
+  const cb = [c.x - b.x, c.y - b.y];
+  const dot = ab[0]*cb[0] + ab[1]*cb[1];
+  const cross = ab[0]*cb[1] - ab[1]*cb[0];
+  return Math.abs(Math.atan2(Math.abs(cross), dot) * 180 / Math.PI);
+}
+
+/* ---------------- RESET ---------------- */
+function resetWorkout() {
+  reps = 0;
+  repState = 'start';
+  repCounter.textContent = '0';
+  phaseEl.textContent = 'Ready';
+}
+
+/* ---------------- EXERCISES ---------------- */
+function detectBicepCurl(lm) {
+  const angle = angle3(lm[11], lm[13], lm[15]);
+
+  if (angle < 30) showCorrection("Elbow too tight — avoid over curl", "error");
+  if (angle > 170) showCorrection("Fully extend arm before curl", "warn");
+
+  if (repState === 'start' && angle > 150) {
+    repState = 'down';
+    phaseEl.textContent = 'Curl Up';
+  } else if (repState === 'down' && angle < 50) {
+    repState = 'up';
+  } else if (repState === 'up' && angle > 150) {
+    reps++;
+    repCounter.textContent = reps;
+    repState = 'down';
+    showBanner(`Rep ${reps} ✓`, 'good');
+  }
+}
+
+function detectSquat(lm) {
+  const angle = angle3(lm[23], lm[25], lm[27]);
+
+  if (angle > 175) showCorrection("Don't lock knees at top", "warn");
+  if (angle < 70) showCorrection("Too deep — maintain control", "error");
+
+  if (repState === 'start' && angle > 160) {
+    repState = 'up';
+    phaseEl.textContent = 'Squat Down';
+  } else if (repState === 'up' && angle < 90) {
+    repState = 'down';
+  } else if (repState === 'down' && angle > 160) {
+    reps++;
+    repCounter.textContent = reps;
+    repState = 'up';
+    showBanner(`Rep ${reps} ✓`, 'good');
+  }
+}
+
+function detectPushup(lm) {
+  const angle = angle3(lm[11], lm[13], lm[15]);
+
+  if (angle < 60) showCorrection("Elbows flaring too much", "error");
+
+  if (repState === 'start' && angle > 160) {
+    repState = 'up';
+    phaseEl.textContent = 'Lower Down';
+  } else if (repState === 'up' && angle < 90) {
+    repState = 'down';
+  } else if (repState === 'down' && angle > 160) {
+    reps++;
+    repCounter.textContent = reps;
+    repState = 'up';
+    showBanner(`Rep ${reps} ✓`, 'good');
+  }
+}
+
+function detectShoulderPress(lm) {
+  const angle = angle3(lm[11], lm[13], lm[15]);
+
+  if (angle < 40) showCorrection("Start at shoulder level", "warn");
+  if (angle > 170) showCorrection("Avoid overextending", "error");
+
+  if (repState === 'start' && angle < 90) {
+    repState = 'down';
+    phaseEl.textContent = 'Press Up';
+  } else if (repState === 'down' && angle > 160) {
+    reps++;
+    repCounter.textContent = reps;
+    repState = 'start';
+    showBanner(`Rep ${reps} ✓`, 'good');
+  }
+}
+
+/* ---------------- MEDIA PIPE ---------------- */
+function onResults(results) {
+  if (!results.poseLandmarks) return;
+
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // REMOVE FACE: only draw body connections
+  drawConnectors(
+    ctx,
+    results.poseLandmarks,
+    POSE_CONNECTIONS.filter(([a, b]) => a > 10 && b > 10),
+    { color: '#1D9E75', lineWidth: 3 }
+  );
+
+  const lm = results.poseLandmarks;
+  currentExercise = exerciseSelect.value;
+
+  switch (currentExercise) {
+    case 'bicep_curl': detectBicepCurl(lm); break;
+    case 'squat': detectSquat(lm); break;
+    case 'pushup': detectPushup(lm); break;
+    case 'shoulder_press': detectShoulderPress(lm); break;
+  }
+}
+
+/* ---------------- START CAMERA ---------------- */
+startBtn.onclick = async () => {
+  const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+  video.srcObject = stream;
+  await video.play();
+
+  video.style.display = 'block';
+  canvas.style.display = 'block';
+
+  const pose = new Pose({
+    locateFile: file =>
+      `https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5/${file}`
+  });
+
+  pose.setOptions({
+    modelComplexity: 1,
+    smoothLandmarks: true,
+    minDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
+  });
+
+  pose.onResults(onResults);
+
+  const camera = new Camera(video, {
+    onFrame: async () => {
+      await pose.send({ image: video });
+    },
+    width: 640,
+    height: 480
+  });
+
+  camera.start();
+
+  startBtn.disabled = true;
+  startBtn.textContent = "Camera Running";
+};
+
+/* ---------------- RESET BUTTON ---------------- */
+document.getElementById('reset-btn').onclick = resetWorkout;
+exerciseSelect.addEventListener('change', resetWorkout);
+</script>
+
+</body>
+</html>
